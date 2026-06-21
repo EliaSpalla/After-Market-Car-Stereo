@@ -26,23 +26,62 @@ struct FormatChunk {
     short bitsPerSample;
 };
 
-int main() {
-    ifstream file("musica.wav", ios::binary);
+ifstream canzone;
 
-    if (!file) {
-        cerr << "Impossibile aprire il file 'musica.wav'!" << endl;
-        return 1;
+string checkFormato(ifstream &canzone);
+int letturaAudioWav(ifstream &canzone);
+int letturaAudioMp3(ifstream &canzone);
+
+bool avvioCanzone(string nomeFile) {
+    canzone.open(nomeFile, ios::binary);
+
+    if (!canzone) {
+        cerr << "Impossibile aprire il file" << endl;
+        return false;
+    }
+    
+    string formato = checkFormato(canzone);
+    
+    if (formato == "wav") {
+        letturaAudioWav(canzone);
+        return true;
+    }
+    else if (formato == "mp3") {
+        letturaAudioMp3(canzone);
+        return true;
+    }else{
+        cerr << "formato non riconosciuto tra wav o mp3";
+        canzone.close();
+        return false;
     }
 
-    // 1. Leggiamo l'intestazione principale
+}
+
+/*
+    IMPORTANTISSIMO da aggiungere il controllo dei file mp3
+*/
+string checkFormato(ifstream &canzone) {
     WAVHeader header;
-    file.read(reinterpret_cast<char*>(&header), sizeof(WAVHeader));
+    canzone.read(reinterpret_cast<char*>(&header), sizeof(WAVHeader));
 
-    if (string(header.riff, 4) != "RIFF" || string(header.wave, 4) != "WAVE") {
-        cerr << "Non e' un file .wav valido!" << endl;
-        file.close();
-        return 1;
+    if (string(header.riff, 4) == "RIFF" || string(header.wave, 4) == "WAVE") {
+        return "wav";
+    //controllo mp3
+    }else if(false){
+        return "mp3";
     }
+
+    return 0;
+}
+
+int letturaAudioMp3(ifstream &canzone) {
+
+    return 0;
+}
+
+int letturaAudioWav(ifstream &canzone) {
+    
+
 
     FormatChunk fmt = { 0 };
     int dataSize = 0;
@@ -53,15 +92,15 @@ int main() {
     char chunkID[4];
     int chunkSize;
 
-    while (file.read(chunkID, 4) && file.read(reinterpret_cast<char*>(&chunkSize), 4)) {
+    while (canzone.read(chunkID, 4) && canzone.read(reinterpret_cast<char*>(&chunkSize), 4)) {
         string id(chunkID, 4);
 
         if (id == "fmt ") {
             // Abbiamo trovato i dati di formato!
-            file.read(reinterpret_cast<char*>(&fmt), sizeof(FormatChunk));
+            canzone.read(reinterpret_cast<char*>(&fmt), sizeof(FormatChunk));
             // Se il chunk 'fmt ' è più grande di 16 byte (rari casi), saltiamo il resto
             if (chunkSize > sizeof(FormatChunk)) {
-                file.seekg(chunkSize - sizeof(FormatChunk), ios::cur);
+                canzone.seekg(chunkSize - sizeof(FormatChunk), ios::cur);
             }
         }
         else if (id == "data") {
@@ -71,13 +110,13 @@ int main() {
         }
         else {
             // È un chunk extra (es. metadati). Lo saltiamo per andare al prossimo.
-            file.seekg(chunkSize, ios::cur);
+            canzone.seekg(chunkSize, ios::cur);
         }
     }
 
     if (dataSize == 0 || fmt.sampleRate == 0) {
         cerr << "Errore: Impossibile trovare i dati audio nel file!" << endl;
-        file.close();
+        canzone.close();
         return 1;
     }
 
@@ -91,8 +130,8 @@ int main() {
 
     // 3. Lettura dei dati audio
     vector<char> audioBuffer(dataSize);
-    file.read(audioBuffer.data(), dataSize);
-    file.close();
+    canzone.read(audioBuffer.data(), dataSize);
+    canzone.close();
 
     // 4. CONFIGURAZIONE SCHEDA AUDIO
     WAVEFORMATEX wfx;
@@ -144,3 +183,13 @@ int main() {
     cout << "Riproduzione terminata." << endl;
     return 0;
 }
+
+int main() {
+    string nomeFile;
+    cout << "nome del file da aprire: ";
+    cin >> nomeFile;
+    avvioCanzone(nomeFile);
+
+    return 0;
+}
+
