@@ -5,191 +5,250 @@
 #include <windows.h>  
 #include <mmeapi.h>   
 
+// Integrazione della libreria dr_mp3 per la decodifica
+#define DR_MP3_IMPLEMENTATION
+#include "dr_mp3.h"
+
+// Collegamento automatico alla libreria multimediale di Windows
 #pragma comment(lib, "winmm.lib")
 
 using namespace std;
 
-// Struttura per i primi byte essenziali del file
 struct WAVHeader {
-    char riff[4];           // "RIFF"
-    int fileSize;
-    char wave[4];           // "WAVE"
+    char riff[4];      // Deve contenere "RIFF"
+    int fileSize;      // Dimensione totale del file meno 8 byte
+    char wave[4];      // Deve contenere "WAVE"
 };
 
-// Struttura per i parametri del formato
 struct FormatChunk {
-    short audioFormat;
-    short numChannels;
-    int sampleRate;
-    int byteRate;
-    short blockAlign;
-    short bitsPerSample;
+    short audioFormat;    // Tipo di compressione (1 = PCM Lineare)
+    short numChannels;    // Numero di canali (1 = Mono, 2 = Stereo)
+    int sampleRate;       // Frequenza di campionamento (es. 44100 Hz)
+    int byteRate;         // Byte al secondo (Frequenza * BlockAlign)
+    short blockAlign;     // Byte per singolo campione totale (Canali * BitPerSample / 8)
+    short bitsPerSample;  // Risoluzione audio (es. 16 bit)
 };
 
-ifstream canzone;
+bool isCanzoneInRiproduzione = false;
 
-string checkFormato(ifstream &canzone);
-int letturaAudioWav(ifstream &canzone);
-int letturaAudioMp3(ifstream &canzone);
+string ottieniFormato(const string& percorsoFile);
+bool controllaEstensioneMp3(ifstream& file);
+bool controllaEstensioneWav(ifstream& file);
+int riproduciWav(const string& percorsoFile);
+int riproduciMp3(const string& percorsoFile);
 
-bool avvioCanzone(string nomeFile) {
-    canzone.open(nomeFile, ios::binary);
 
-    if (!canzone) {
-        cerr << "Impossibile aprire il file" << endl;
+bool avvioCanzone(const string& percorsoFile) {
+    string formato = ottieniFormato(percorsoFile);
+
+    if (formato == "null") {
+        cerr << "Errore: Formato file non supportato o file non trovato." << endl;
         return false;
     }
-    
-    string formato = checkFormato(canzone);
-    
+
+    isCanzoneInRiproduzione = true;
+
     if (formato == "wav") {
-        letturaAudioWav(canzone);
-        return true;
+        return (riproduciWav(percorsoFile) == 0);
     }
     else if (formato == "mp3") {
-        letturaAudioMp3(canzone);
-        return true;
-    }else{
-        cerr << "formato non riconosciuto tra wav o mp3";
-        canzone.close();
-        return false;
+        return (riproduciMp3(percorsoFile) == 0);
     }
 
+    return false;
 }
 
-/*
-    IMPORTANTISSIMO da aggiungere il controllo dei file mp3
-*/
-string checkFormato(ifstream &canzone) {
+// Analizza i primi byte del file per riconoscerne il tipo reale (Magic Numbers)
+string ottieniFormato(const string& percorsoFile) {
+    ifstream file(percorsoFile, ios::binary);
+    if (!file) return "null";
+
+    if (controllaEstensioneMp3(file)) return "mp3";
+    if (controllaEstensioneWav(file)) return "wav";
+
+    return "null";
+}
+
+bool controllaEstensioneWav(ifstream& file) {
+    file.clear();
+    file.seekg(0, ios::beg);
+
     WAVHeader header;
-    canzone.read(reinterpret_cast<char*>(&header), sizeof(WAVHeader));
+    file.read(reinterpret_cast<char*>(&header), sizeof(WAVHeader));
 
-    if (string(header.riff, 4) == "RIFF" || string(header.wave, 4) == "WAVE") {
-        return "wav";
-    //controllo mp3
-    }else if(false){
-        return "mp3";
+    return (string(header.riff, 4) == "RIFF" && string(header.wave, 4) == "WAVE");
+}
+
+bool controllaEstensioneMp3(ifstream& file) {
+    file.clear();
+    file.seekg(0, ios::beg);
+
+    unsigned char header[3];
+    file.read(reinterpret_cast<char*>(header), 3);
+
+    // Verifica tag ID3 o frame audio MP3 standard (0xFFE0)
+    if (header[0] == 0x49 && header[1] == 0x44 && header[2] == 0x33) return true;
+    if (header[0] == 0xFF && (header[1] & 0xE0) == 0xE0) return true;
+
+    return false;
+}
+
+
+int riproduciMp3(const string& percorsoFile) {
+    drmp3 mp3;
+
+    if (!drmp3_init_file(&mp3, percorsoFile.c_str(), NULL)) {
+        cerr << "Errore MP3: Impossibile decodificare il file." << endl;
+        isCanzoneInRiproduzione = false;
+        return 1;
     }
 
+    // Configurazione del formato di output per la scheda audio Windows
+    WAVEFORMATEX wfx = { 0 };
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = mp3.channels;
+    wfx.nSamplesPerSec = mp3.sampleRate;
+    wfx.wBitsPerSample = 16; // Output forzato a 16-bit per massima compatibilità
+    wfx.nBlockAlign = (wfx.nChannels * wfx.wBitsPerSample) / 8;
+    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+
+    // Gestione sincrona tramite eventi hardware Windows
+    HANDLE hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+    HWAVEOUT hWaveOut;
+
+    if (waveOutOpen(&hWaveOut, WAVE_MAPPER, &wfx, (DWORD_PTR)hEvent, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+        CloseHandle(hEvent);
+        drmp3_uninit(&mp3);
+        isCanzoneInRiproduzione = false;
+        return 1;
+    }
+
+    const int BUFFER_SIZE = 4096;
+    float floatBuffer[BUFFER_SIZE];
+    vector<short> buffer16Bit(BUFFER_SIZE); // Memorizzazione persistente fuori dal ciclo
+
+    cout << "In riproduzione MP3: " << percorsoFile << endl;
+
+    while (isCanzoneInRiproduzione) {
+        drmp3_uint64 framesRead = drmp3_read_pcm_frames_f32(&mp3, BUFFER_SIZE / mp3.channels, floatBuffer);
+        if (framesRead == 0) break; // Fine del file o errore
+
+        int totalSamples = framesRead * mp3.channels;
+
+        // Conversione dei campioni: Float (-1.0 a 1.0) -> Short (-32768 a 32767)
+        for (int i = 0; i < totalSamples; ++i) {
+            float sample = floatBuffer[i];
+            if (sample > 1.0f)  sample = 1.0f;
+            if (sample < -1.0f) sample = -1.0f;
+            buffer16Bit[i] = static_cast<short>(sample * 32767.0f);
+        }
+
+        WAVEHDR waveHeader = { 0 };
+        waveHeader.lpData = reinterpret_cast<LPSTR>(buffer16Bit.data());
+        waveHeader.dwBufferLength = totalSamples * sizeof(short);
+
+        waveOutPrepareHeader(hWaveOut, &waveHeader, sizeof(WAVEHDR));
+        waveOutWrite(hWaveOut, &waveHeader, sizeof(WAVEHDR));
+
+        // Mette in pausa il thread corrente finché la scheda audio non richiede altri dati
+        WaitForSingleObject(hEvent, INFINITE);
+        waveOutUnprepareHeader(hWaveOut, &waveHeader, sizeof(WAVEHDR));
+    }
+
+    waveOutClose(hWaveOut);
+    CloseHandle(hEvent);
+    drmp3_uninit(&mp3);
+    isCanzoneInRiproduzione = false;
     return 0;
 }
 
-int letturaAudioMp3(ifstream &canzone) {
 
-    return 0;
-}
-
-int letturaAudioWav(ifstream &canzone) {
-    
-
+int riproduciWav(const string& percorsoFile) {
+    ifstream file(percorsoFile, ios::binary);
+    if (!file) {
+        isCanzoneInRiproduzione = false;
+        return 1;
+    }
 
     FormatChunk fmt = { 0 };
     int dataSize = 0;
-
-    // 2. SCANSIONE UNIVERSALE DEI CHUNK
-    // Questo ciclo legge il file a blocchi finché non trova "fmt " e "data", 
-    // saltando qualsiasi metadato extra presente nel file.
     char chunkID[4];
     int chunkSize;
 
-    while (canzone.read(chunkID, 4) && canzone.read(reinterpret_cast<char*>(&chunkSize), 4)) {
+    // Scansione della struttura interna del file WAV (Subchunks)
+    while (file.read(chunkID, 4) && file.read(reinterpret_cast<char*>(&chunkSize), 4)) {
         string id(chunkID, 4);
-
         if (id == "fmt ") {
-            // Abbiamo trovato i dati di formato!
-            canzone.read(reinterpret_cast<char*>(&fmt), sizeof(FormatChunk));
-            // Se il chunk 'fmt ' è più grande di 16 byte (rari casi), saltiamo il resto
+            file.read(reinterpret_cast<char*>(&fmt), sizeof(FormatChunk));
             if (chunkSize > sizeof(FormatChunk)) {
-                canzone.seekg(chunkSize - sizeof(FormatChunk), ios::cur);
+                file.seekg(chunkSize - sizeof(FormatChunk), ios::cur);
             }
         }
         else if (id == "data") {
-            // Abbiamo trovato l'inizio dell'audio vero e proprio!
             dataSize = chunkSize;
-            break; // Usciamo dal ciclo, siamo pronti a leggere l'audio
+            break;
         }
         else {
-            // È un chunk extra (es. metadati). Lo saltiamo per andare al prossimo.
-            canzone.seekg(chunkSize, ios::cur);
+            file.seekg(chunkSize, ios::cur);
         }
     }
 
     if (dataSize == 0 || fmt.sampleRate == 0) {
-        cerr << "Errore: Impossibile trovare i dati audio nel file!" << endl;
-        canzone.close();
+        file.close();
+        isCanzoneInRiproduzione = false;
         return 1;
     }
 
-    // Stampa delle informazioni reali
-    cout << "=== LETTURA FILE WAV COMPLETATA ===" << endl;
-    cout << "Canali               : " << (fmt.numChannels == 1 ? "Mono" : "Stereo") << endl;
-    cout << "Frequenza            : " << fmt.sampleRate << " Hz" << endl;
-    cout << "Risoluzione          : " << fmt.bitsPerSample << " bit" << endl;
-    cout << "Dimensione audio     : " << dataSize << " byte" << endl;
-    cout << "-----------------------------------" << endl;
-
-    // 3. Lettura dei dati audio
     vector<char> audioBuffer(dataSize);
-    canzone.read(audioBuffer.data(), dataSize);
-    canzone.close();
+    file.read(audioBuffer.data(), dataSize);
+    file.close();
 
-    // 4. CONFIGURAZIONE SCHEDA AUDIO
-    WAVEFORMATEX wfx;
+    WAVEFORMATEX wfx = { 0 };
     wfx.wFormatTag = WAVE_FORMAT_PCM;
     wfx.nChannels = fmt.numChannels;
     wfx.nSamplesPerSec = fmt.sampleRate;
     wfx.nAvgBytesPerSec = fmt.byteRate;
     wfx.nBlockAlign = fmt.blockAlign;
     wfx.wBitsPerSample = fmt.bitsPerSample;
-    wfx.cbSize = 0;
 
+    HANDLE hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
     HWAVEOUT hWaveOut;
-    MMRESULT result = waveOutOpen(&hWaveOut, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
+    waveOutOpen(&hWaveOut, WAVE_MAPPER, &wfx, (DWORD_PTR)hEvent, 0, CALLBACK_EVENT);
 
-    if (result != MMSYSERR_NOERROR) {
-        cerr << "Errore nell'apertura della scheda audio! Codice: " << result << endl;
-        return 1;
-    }
-
-    // 5. PREPARAZIONE BUFFER
-    WAVEHDR waveHeader;
+    WAVEHDR waveHeader = { 0 };
     waveHeader.lpData = audioBuffer.data();
     waveHeader.dwBufferLength = dataSize;
-    waveHeader.dwBytesRecorded = 0;
-    waveHeader.dwUser = 0;
-    waveHeader.dwFlags = 0;
-    waveHeader.dwLoops = 0;
 
+    cout << "In riproduzione WAV: " << percorsoFile << endl;
     waveOutPrepareHeader(hWaveOut, &waveHeader, sizeof(WAVEHDR));
-
-    // 6. RIPRODUZIONE E CONTROLLO DELLA PAUSA
-    cout << "In riproduzione..." << endl;
     waveOutWrite(hWaveOut, &waveHeader, sizeof(WAVEHDR));
 
-    // SISTEMAZIONE DEL BUFFER DI INPUT:
-    // Puliamo i vecchi caratteri residui per evitare che il programma si chiuda da solo
-    cin.clear();
-    fflush(stdin);
+    // Monitoraggio a blocchi temporizzati per permettere l'interruzione anticipata
+    while (isCanzoneInRiproduzione && !(waveHeader.dwFlags & WHDR_DONE)) {
+        WaitForSingleObject(hEvent, 100);
+    }
 
-    cout << "Premi un tasto qualsiasi e poi INVIO per interrompere il programma." << endl;
-    char pausa;
-    cin >> pausa; // Questo costringe il terminale ad aspettare un vero input dall'utente
-
-    // 7. PULIZIA
     waveOutReset(hWaveOut);
     waveOutUnprepareHeader(hWaveOut, &waveHeader, sizeof(WAVEHDR));
     waveOutClose(hWaveOut);
+    CloseHandle(hEvent);
 
-    cout << "Riproduzione terminata." << endl;
+    isCanzoneInRiproduzione = false;
     return 0;
 }
+
+// Funzione esterna richiamabile dal ponte d'interfaccia
+void fermaCanzone() {
+    isCanzoneInRiproduzione = false;
+}
+
 
 int main() {
-    string nomeFile;
-    cout << "nome del file da aprire: ";
-    cin >> nomeFile;
-    avvioCanzone(nomeFile);
+    string percorsoCompleto;
+    cout << "Inserisci il percorso assoluto del file: ";
 
+    getline(cin, percorsoCompleto);
+
+    avvioCanzone(percorsoCompleto);
     return 0;
 }
-
